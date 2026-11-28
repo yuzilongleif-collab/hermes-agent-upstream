@@ -295,14 +295,29 @@ For narrated videos (testimonials, quotes, storytelling), generate speech audio 
 
 ### ElevenLabs Voice Generation
 
+Use `requests` with `urllib3>=2` so the HTTP client rejects interrupted responses with a declared length or chunked framing. Keep clip paths in a caller-owned output directory. The size check below is only a reuse heuristic: regenerate any suspect clip left by the older example rather than treating it as validated.
+
 ```python
-import requests, time, os
+import os
+import stat
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import requests
 
 def generate_tts(text, voice_id, api_key, output_path, model="eleven_multilingual_v2"):
-    """Generate TTS audio via ElevenLabs API. Streams response to disk."""
-    # Skip if already generated (idempotent re-runs)
-    if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-        return
+    """Publish the clip only after a successful streamed response."""
+    output_path = Path(output_path).resolve()
+    previous_mode = None
+    if output_path.exists():
+        previous = output_path.stat()
+        if previous.st_size > 1000:
+            return
+        # Preserve normal overwrite permissions without truncating the old clip.
+        with output_path.open("ab"):
+            pass
+        previous_mode = stat.S_IMODE(previous.st_mode)
 
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
     headers = {"xi-api-key": api_key, "Content-Type": "application/json"}
@@ -316,11 +331,17 @@ def generate_tts(text, voice_id, api_key, output_path, model="eleven_multilingua
             "use_speaker_boost": True,
         },
     }
-    resp = requests.post(url, json=data, headers=headers, stream=True)
-    resp.raise_for_status()
-    with open(output_path, "wb") as f:
-        for chunk in resp.iter_content(chunk_size=4096):
-            f.write(chunk)
+    # Keep the staging file on the same filesystem for atomic replacement.
+    with TemporaryDirectory(dir=output_path.parent, prefix=".tts-") as scratch:
+        staged = Path(scratch) / output_path.name
+        with requests.post(url, json=data, headers=headers, stream=True) as resp:
+            resp.raise_for_status()
+            with staged.open("wb") as f:
+                for chunk in resp.iter_content(chunk_size=4096):
+                    f.write(chunk)
+        if previous_mode is not None:
+            staged.chmod(previous_mode)
+        os.replace(staged, output_path)
     time.sleep(0.3)  # rate limit: avoid 429s on batch generation
 ```
 
@@ -401,13 +422,20 @@ QUOTES_TTS = [
 ### Audio Pipeline
 
 1. Generate individual TTS clips (MP3 per quote, skipping existing)
-2. Convert each to WAV (mono, 22050 Hz) for duration measurement and concatenation
+2. Convert each to WAV (mono, 22050 Hz) in a temporary directory for duration measurement and concatenation
 3. Calculate timing: intro pad + speech + gaps + outro pad = target duration
-4. Concatenate into single TTS track with silence padding
+4. Concatenate into the requested narration WAV with silence padding (default: `audio-output/tts_full.wav`)
 5. Mix with background music
 
 ```python
-def build_tts_track(tts_clips, target_duration, intro_pad=5.0, outro_pad=4.0):
+import subprocess
+import wave
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+def build_tts_track(tts_clips, target_duration, intro_pad=5.0, outro_pad=4.0, *, output_path=None):
     """Concatenate TTS clips with calculated gaps, pad to target duration.
 
     Returns:
@@ -415,19 +443,23 @@ def build_tts_track(tts_clips, target_duration, intro_pad=5.0, outro_pad=4.0):
     """
     sr = 22050
 
-    # Convert MP3s to WAV for duration and sample-level concatenation
+    output_path = Path(output_path) if output_path is not None else Path("audio-output/tts_full.wav")
     durations = []
-    for clip in tts_clips:
-        wav = clip.replace(".mp3", ".wav")
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", clip, "-ac", "1", "-ar", str(sr),
-             "-sample_fmt", "s16", wav],
-            capture_output=True, check=True)
-        result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "csv=p=0", wav],
-            capture_output=True, text=True)
-        durations.append(float(result.stdout.strip()))
+    samples_by_clip = []
+    with TemporaryDirectory(prefix="ascii-tts-") as scratch:
+        for i, clip in enumerate(tts_clips):
+            wav = Path(scratch) / f"{i}.wav"
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(clip), "-ac", "1", "-ar", str(sr),
+                 "-sample_fmt", "s16", str(wav)],
+                capture_output=True, check=True)
+            result = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", str(wav)],
+                capture_output=True, text=True, check=True)
+            durations.append(float(result.stdout.strip()))
+            with wave.open(str(wav), "rb") as wf:
+                samples_by_clip.append(np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16))
 
     # Calculate gap to fill target duration
     total_speech = sum(durations)
@@ -440,10 +472,7 @@ def build_tts_track(tts_clips, target_duration, intro_pad=5.0, outro_pad=4.0):
     t = intro_pad
     all_audio = [np.zeros(int(sr * intro_pad), dtype=np.int16)]
 
-    for i, dur in enumerate(durations):
-        wav = tts_clips[i].replace(".mp3", ".wav")
-        with wave.open(wav) as wf:
-            samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    for i, (dur, samples) in enumerate(zip(durations, samples_by_clip)):
         timing.append((t, t + dur, i))
         all_audio.append(samples)
         t += dur
@@ -461,8 +490,9 @@ def build_tts_track(tts_clips, target_duration, intro_pad=5.0, outro_pad=4.0):
     else:
         full = full[:target_samples]
 
-    # Write concatenated TTS track
-    with wave.open("tts_full.wav", "w") as wf:
+    # Write only the caller's chosen narration path, not the source directory.
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(output_path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sr)
@@ -496,12 +526,23 @@ def mix_audio(tts_path, bgm_path, output_path, bgm_volume=0.15):
     )
     cmd = [
         "ffmpeg", "-y",
-        "-i", tts_path,
-        "-i", bgm_path,
+        "-i", str(tts_path),
+        "-i", str(bgm_path),
         "-filter_complex", filter_complex,
-        "-map", "[out]", output_path,
+        "-map", "[out]", str(output_path),
     ]
     subprocess.run(cmd, capture_output=True, check=True)
+```
+
+Pass the same narration path to the mixer. Keep the narration and mixed outputs in a directory separate from source media:
+
+```python
+from pathlib import Path
+
+audio_dir = Path("audio-output")
+narration = audio_dir / "tts_full.wav"
+timing = build_tts_track(tts_clips, target_duration, output_path=narration)
+mix_audio(narration, bgm_path, audio_dir / "mixed.wav")
 ```
 
 ### Per-Quote Visual Style
